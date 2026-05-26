@@ -1,0 +1,91 @@
+# ---------------------------------------------------------------------------
+# ECS — dedicated cluster + task definition for the fotoback-ai batch job
+# No ECS Service is created: this is a one-shot task invoked via run-task.
+# ---------------------------------------------------------------------------
+
+# ── ECS Cluster ────────────────────────────────────────────────────────────
+
+resource "aws_ecs_cluster" "this" {
+  name = var.cluster_name
+
+  tags = { Project = "fotoback-ai" }
+}
+
+# ── CloudWatch Log Group ───────────────────────────────────────────────────
+
+resource "aws_cloudwatch_log_group" "fotoback_ai" {
+  name              = "/ecs/${var.cluster_name}"
+  retention_in_days = var.log_retention_days
+
+  tags = { Project = "fotoback-ai" }
+}
+
+# ── Security Group ─────────────────────────────────────────────────────────
+# Batch job — no inbound ports needed.
+# Outbound-only: HTTPS (443) to reach S3, Bedrock, and ECR APIs.
+
+resource "aws_security_group" "task_sg" {
+  name        = "fotoback-ai-task-sg"
+  description = "Outbound-only SG for fotoback-ai Fargate batch task"
+  vpc_id      = data.aws_vpc.default.id
+
+  egress {
+    description = "Allow all outbound (S3, Bedrock, ECR, CloudWatch)"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Project = "fotoback-ai" }
+}
+
+# ── Task Definition ────────────────────────────────────────────────────────
+
+resource "aws_ecs_task_definition" "fotoback_ai" {
+  family                   = "fotoback-ai-task"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = tostring(var.container_cpu)
+  memory                   = tostring(var.container_memory)
+  execution_role_arn       = aws_iam_role.execution_role.arn
+  task_role_arn            = aws_iam_role.task_role.arn
+
+  # Match Dockerfile build target (linux/arm64) — same as fotoback-backend
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "ARM64"
+  }
+
+  container_definitions = jsonencode([
+    {
+      name      = "fotoback-ai"
+      image     = "${aws_ecr_repository.fotoback_ai.repository_url}:latest"
+      essential = true
+
+      # Default env vars baked into the task definition.
+      # S3_BUCKET and S3_FOLDER_PATH are intentionally left empty here —
+      # they are supplied per-invocation via --overrides at run-task time.
+      environment = [
+        { name = "AWS_REGION", value = var.bedrock_region },
+        { name = "BEDROCK_MODEL_ID", value = var.bedrock_model_id },
+        { name = "S3_BUCKET", value = var.s3_bucket_name },
+        # S3_FOLDER_PATH is always overridden at run time — left blank as default
+        { name = "S3_FOLDER_PATH", value = "" }
+      ]
+
+      # No secrets block needed — Bedrock and S3 use the IAM task role (no API keys)
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.fotoback_ai.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "fotoback-ai"
+        }
+      }
+    }
+  ])
+
+  tags = { Project = "fotoback-ai" }
+}

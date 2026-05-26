@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars and adjust values.
+# DO NOT commit terraform.tfvars — it may contain sensitive defaults.
+
+aws_region       = "ap-south-1"
+bedrock_region   = "us-east-1"           # Nova Lite is not in ap-south-1
+bedrock_model_id = "us.amazon.nova-lite-v1:0"   # cross-region inference profile
+
+cluster_name     = "fotoback-ai-cluster"
+s3_bucket_name   = "fotoback-backups3"
+ecr_repo_name    = "fotoback/ai"
+
+container_cpu    = 512
+container_memory = 1024
+
+log_retention_days = 14
