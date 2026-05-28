@@ -6,8 +6,10 @@ Key changes from the original:
   - Local filesystem folder replaced with S3 URI (s3://bucket/prefix/)
   - Images are batched up to MAX_BATCH_SIZE per Bedrock call (bulk processing)
   - Google ADK wrapper removed (not needed for a batch job)
-  - photo_date extracted from EXIF metadata (DateTimeOriginal) before sending to
-    Bedrock; falls back to S3 LastModified if EXIF is absent
+  - photo_date resolution (priority order):
+      1. EXIF DateTimeOriginal embedded in the image
+      2. x-amz-meta-photo-date S3 custom metadata (set by iOS app from PHAsset.creationDate)
+      3. S3 LastModified (upload timestamp — least accurate, last resort)
 
 Everything else is preserved from the original:
   - scan_and_summarize_folder() function signature
@@ -182,13 +184,32 @@ def _build_bedrock_client(aws_region: str):
     return boto3.client("bedrock-runtime", region_name=aws_region)
 
 
+def _get_s3_photo_date(bucket: str, key: str, s3_client) -> str | None:
+    """
+    Fetch the x-amz-meta-photo-date custom metadata from a thumbnail's S3 object.
+
+    The iOS app sets this at upload time from PHAsset.creationDate so it carries
+    the true capture date even after EXIF is stripped during thumbnail generation.
+    Returns an ISO string or None if the metadata key is absent.
+    """
+    try:
+        head = s3_client.head_object(Bucket=bucket, Key=key)
+        # AWS lowercases all metadata keys; header was "x-amz-meta-photo-date"
+        return head.get("Metadata", {}).get("photo-date")
+    except Exception as exc:
+        logger.debug("head-object failed for %s: %s", key, exc)
+        return None
+
+
 def _list_image_keys(bucket: str, prefix: str, aws_region: str) -> list[dict]:
     """
     Page through S3 objects under prefix and return a list of
-    {"key": str, "ext": str, "s3_last_modified": str} dicts for supported image types.
+    {"key": str, "ext": str, "s3_last_modified": str, "s3_photo_date": str|None}
+    dicts for supported image types.
 
-    s3_last_modified is kept as an ISO string so it can be used as a fallback
-    photo_date when the image has no EXIF metadata.
+    s3_photo_date is read from the x-amz-meta-photo-date custom metadata set by
+    the iOS app at thumbnail upload time (PHAsset.creationDate). Falls back to
+    s3_last_modified (upload timestamp) when absent.
     """
     s3 = _build_s3_client(aws_region)
     paginator = s3.get_paginator("list_objects_v2")
@@ -208,7 +229,14 @@ def _list_image_keys(bucket: str, prefix: str, aws_region: str) -> list[dict]:
                     last_modified.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                     if last_modified else None
                 )
-                results.append({"key": key, "ext": ext, "s3_last_modified": s3_ts})
+                # Read iOS-supplied capture date from S3 custom metadata (one head-object per file)
+                s3_photo_date = _get_s3_photo_date(bucket, key, s3)
+                results.append({
+                    "key": key,
+                    "ext": ext,
+                    "s3_last_modified": s3_ts,
+                    "s3_photo_date": s3_photo_date,
+                })
 
     logger.info("Found %d image(s) under s3://%s/%s", len(results), bucket, norm_prefix)
     return results
@@ -363,7 +391,8 @@ def scan_and_summarize_folder(folder_path: str) -> str:
         ext = entry["ext"]
         file_name = key.split("/")[-1]
         fmt = EXT_TO_FORMAT.get(ext, "jpeg")
-        s3_fallback_date = entry.get("s3_last_modified")   # from list_objects_v2
+        s3_photo_date  = entry.get("s3_photo_date")     # x-amz-meta-photo-date (iOS PHAsset.creationDate)
+        s3_fallback_date = entry.get("s3_last_modified")   # upload timestamp, last resort
 
         print(f"[Tool] Downloading: {file_name}")
         try:
@@ -374,12 +403,17 @@ def scan_and_summarize_folder(folder_path: str) -> str:
                 with open(key, "rb") as fh:
                     img_bytes = fh.read()
 
-            # 1. Extract EXIF date from original bytes (before resize strips metadata)
+            # Priority: 1) EXIF DateTimeOriginal  2) iOS x-amz-meta-photo-date  3) S3 LastModified
             photo_date = _extract_exif_date(img_bytes)
-            if not photo_date:
+            if photo_date:
+                logger.debug("%s: using EXIF date (%s)", file_name, photo_date)
+            elif s3_photo_date:
+                photo_date = s3_photo_date
+                logger.info("%s: no EXIF — using iOS metadata photo-date (%s)", file_name, photo_date)
+            else:
                 photo_date = s3_fallback_date
                 if photo_date:
-                    logger.debug("%s: no EXIF date — using S3 LastModified (%s)", file_name, photo_date)
+                    logger.info("%s: no EXIF or iOS metadata — using S3 LastModified (%s)", file_name, photo_date)
 
             # 2. Resize to MAX_IMAGE_PX before sending to Bedrock (reduces payload)
             img_bytes = _resize_for_bedrock(img_bytes, fmt)
