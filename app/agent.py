@@ -255,16 +255,46 @@ def _download_image_bytes(bucket: str, key: str, aws_region: str) -> bytes:
 # Bedrock bulk analysis
 # ---------------------------------------------------------------------------
 
-def _analyze_batch(
-    batch: list[dict],      # list of {"file_name": str, "bytes": bytes, "format": str}
+def _parse_json_array(raw_text: str) -> list | None:
+    """
+    Best-effort parse of a Bedrock response into a JSON array.
+
+    Strips markdown fences, then tries the cleaned text as-is and, failing that,
+    a salvaged substring from the first '[' to the last ']' (handles stray
+    commentary the model sometimes adds around the array). Returns the list or
+    None if no valid JSON array could be recovered.
+    """
+    cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text.strip())
+    cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+
+    candidates = [cleaned]
+    start, end = cleaned.find("["), cleaned.rfind("]")
+    if start != -1 and end > start:
+        candidates.append(cleaned[start : end + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, list):
+            return parsed
+
+    logger.warning("JSON parse failed | raw: %s", raw_text)
+    return None
+
+
+def _invoke_batch(
+    batch: list[dict],
     bedrock_client,
     model_id: str,
-) -> list[dict]:
+) -> list | None:
     """
-    Send a batch of up to MAX_BATCH_SIZE images to Bedrock in a single converse call.
-    Returns a list of per-image analysis dicts.
-
-    The model is asked to return a JSON array in the same order as the images provided.
+    Send one batch to Bedrock and return the parsed JSON array, or None if the
+    response wasn't a valid JSON array of the expected length. A length mismatch
+    is treated as a failure because the result is mapped to images by index —
+    a short array would silently mis-assign (and the no_child gate would then
+    flag real children as having no child).
     """
     filenames_str = "\n".join(
         f"{i + 1}. {item['file_name']}" for i, item in enumerate(batch)
@@ -295,29 +325,58 @@ def _analyze_batch(
     raw_text = response["output"]["message"]["content"][0]["text"].strip()
     logger.debug("Raw Bedrock response for batch of %d: %s", len(batch), raw_text)
 
-    # Strip markdown fences if the model wraps its output despite instructions
-    cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text)
-    cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    parsed = _parse_json_array(raw_text)
+    if parsed is not None and len(parsed) != len(batch):
+        logger.warning(
+            "Batch of %d returned %d element(s) — treating as parse failure",
+            len(batch), len(parsed),
+        )
+        return None
+    return parsed
 
-    try:
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, list):
-            raise ValueError(f"Expected JSON array, got {type(parsed).__name__}")
-    except (json.JSONDecodeError, ValueError) as exc:
-        logger.warning("JSON parse failed for batch: %s | raw: %s", exc, raw_text)
-        # Fall back: mark every item in the batch as failed
-        return [
-            {
-                "file_name": item["file_name"],
-                "photo_date": item.get("photo_date"),
-                "growth_stage": "unknown",
-                "growth_milestone": "unknown",
-                "estimated_age": "unknown",
-                "notes": "",
-                "error": f"Batch JSON parse failed: {exc}",
-            }
-            for item in batch
-        ]
+
+def _analyze_batch(
+    batch: list[dict],      # list of {"file_name": str, "bytes": bytes, "format": str}
+    bedrock_client,
+    model_id: str,
+) -> list[dict]:
+    """
+    Send a batch of up to MAX_BATCH_SIZE images to Bedrock in a single converse call.
+    Returns a list of per-image analysis dicts.
+
+    The model is asked to return a JSON array in the same order as the images
+    provided. If the response isn't valid JSON (or the count is wrong), the batch
+    is split in half and each half retried, so one malformed response no longer
+    dumps every image to "unknown" — only an image that still fails when isolated
+    to its own single-image call is marked failed.
+    """
+    parsed = _invoke_batch(batch, bedrock_client, model_id)
+
+    if parsed is None:
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            logger.warning(
+                "Batch of %d unparseable — splitting into %d + %d and retrying",
+                len(batch), mid, len(batch) - mid,
+            )
+            return (
+                _analyze_batch(batch[:mid], bedrock_client, model_id)
+                + _analyze_batch(batch[mid:], bedrock_client, model_id)
+            )
+        item = batch[0]
+        logger.warning(
+            "%s: invalid JSON even as a single-image batch — marking unknown",
+            item["file_name"],
+        )
+        return [{
+            "file_name": item["file_name"],
+            "photo_date": item.get("photo_date"),
+            "growth_stage": "unknown",
+            "growth_milestone": "unknown",
+            "estimated_age": "unknown",
+            "notes": "",
+            "error": "Model did not return valid JSON",
+        }]
 
     # Stamp file_name and photo_date from our metadata — don't trust the model for these.
     # {} means the model found no child aged 0-10; mark as skipped without further fields.
