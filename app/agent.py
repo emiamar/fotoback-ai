@@ -104,28 +104,28 @@ MAX_IMAGE_PX = 1024
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """
-You are expert in analyzing baby photos and creating timelines of a baby's growth and milestones.
-You will be given a folder of baby photos, and your task is to analyze each photo and extract
-relevant information such as the growth stage of the baby, any identifiable milestones (e.g.,
-crawling, walking, talking), and any other relevant details you can infer from the photos
-(e.g., date, location, activities).
+You are a child photo analyst. Your only task is to detect whether a photo contains a child aged 0-10 years and, if so, extract growth information.
 """.strip()
 
-# Per-image prompt — based on original but extended to handle batch JSON array output
+# Per-image prompt — two-step: child detection first, full analysis only if child present
 BATCH_USER_PROMPT_TEMPLATE = """
-Be crisp and concise in your analysis. You are given {n} baby photo(s).
+You are given {n} photo(s). For each photo (in the order they appear):
 
-For each photo (in the order they appear), return a JSON array where each element has:
-  - "file_name": the filename I provide below (use exactly as given)
-  - "growth_stage": the baby's growth stage (e.g., newborn, infant, toddler, preschooler, unknown)
-  - "growth_milestone": identifiable milestones like crawling, walking, talking, sitting, standing, unknown
-  - "estimated_age": your best guess (e.g., "4-6 months", "1 year", "unknown")
-  - "notes": any other relevant observations, or empty string
+Step 1 — Detection: Does the photo contain a child aged 0-10 years?
+  - If NO: output {{}} for that photo. Stop. Do not analyse further.
+  - If YES: output the full object below.
+
+Full object fields (only when a child is present):
+  - "file_name": use exactly as given
+  - "growth_stage": newborn | infant | toddler | preschooler | child
+  - "growth_milestone": crawling | walking | talking | sitting | standing | unknown
+  - "estimated_age": e.g. "4-6 months", "2 years"
+  - "notes": one short sentence or empty string
 
 Filenames in order:
 {filenames}
 
-Respond ONLY with a valid JSON array. No markdown fences, no extra commentary.
+Return a JSON array with one element per photo ({{}} or full object). No markdown, no commentary.
 """
 
 
@@ -319,13 +319,16 @@ def _analyze_batch(
             for item in batch
         ]
 
-    # Stamp file_name and photo_date from our metadata — don't trust the model for these
+    # Stamp file_name and photo_date from our metadata — don't trust the model for these.
+    # {} means the model found no child aged 0-10; mark as skipped without further fields.
     results = []
     for i, item in enumerate(batch):
         entry = parsed[i] if i < len(parsed) else {}
         entry["file_name"] = item["file_name"]
-        # photo_date comes from EXIF (or S3 LastModified fallback), not the model
-        entry["photo_date"] = item.get("photo_date")   # ISO string or None
+        entry["photo_date"] = item.get("photo_date")
+        if not any(k for k in entry if k not in ("file_name", "photo_date")):
+            entry["growth_stage"] = "no_child"
+            logger.debug("%s: no child detected — skipped full analysis", item["file_name"])
         results.append(entry)
 
     return results
@@ -459,6 +462,9 @@ def scan_and_summarize_folder(folder_path: str) -> str:
             ]
 
         for analysis in analyses:
+            if analysis.get("growth_stage") == "no_child":
+                logger.info("Skipping %s — no child detected", analysis.get("file_name", "?"))
+                continue
             description = (
                 f"File: {analysis.get('file_name', '?')}\n"
                 f"Description: {json.dumps(analysis)}\n---"
