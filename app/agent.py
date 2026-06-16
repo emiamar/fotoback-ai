@@ -36,6 +36,16 @@ try:
 except ImportError:                     # pragma: no cover
     _HAS_PIL = False
 
+# Register pillow-heif so Pillow can open HEIC/HEIF (iOS default format).
+# Once registered, Image.open() handles HEIC transparently for both EXIF
+# extraction and the resize→JPEG transcode that Bedrock requires.
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    _HAS_HEIF = True
+except ImportError:                     # pragma: no cover
+    _HAS_HEIF = False
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -82,13 +92,22 @@ def _extract_exif_date(image_bytes: bytes) -> str | None:
 # ---------------------------------------------------------------------------
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+# HEIC/HEIF (iOS default) is only listed when pillow-heif is installed — otherwise
+# Pillow can't decode it and we'd ship un-openable bytes to Bedrock. Every image is
+# transcoded to JPEG in _resize_for_bedrock before the API call, so no Bedrock-native
+# HEIC support is required.
+if _HAS_HEIF:
+    SUPPORTED_EXTENSIONS |= {".heic", ".heif"}
 
-# Bedrock Converse API requires lowercase format strings
+# Bedrock Converse API requires lowercase format strings.
+# HEIC/HEIF map to "jpeg" because they are transcoded to JPEG before upload.
 EXT_TO_FORMAT = {
     ".jpg":  "jpeg",
     ".jpeg": "jpeg",
     ".png":  "png",
     ".webp": "webp",
+    ".heic": "jpeg",
+    ".heif": "jpeg",
 }
 
 # Keep batches small — large JPEGs eat context fast even after resizing
@@ -104,28 +123,28 @@ MAX_IMAGE_PX = 1024
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """
-You are expert in analyzing baby photos and creating timelines of a baby's growth and milestones.
-You will be given a folder of baby photos, and your task is to analyze each photo and extract
-relevant information such as the growth stage of the baby, any identifiable milestones (e.g.,
-crawling, walking, talking), and any other relevant details you can infer from the photos
-(e.g., date, location, activities).
+You are a child photo analyst. Your only task is to detect whether a photo contains a child aged 0-10 years and, if so, extract growth information.
 """.strip()
 
-# Per-image prompt — based on original but extended to handle batch JSON array output
+# Per-image prompt — two-step: child detection first, full analysis only if child present
 BATCH_USER_PROMPT_TEMPLATE = """
-Be crisp and concise in your analysis. You are given {n} baby photo(s).
+You are given {n} photo(s). For each photo (in the order they appear):
 
-For each photo (in the order they appear), return a JSON array where each element has:
-  - "file_name": the filename I provide below (use exactly as given)
-  - "growth_stage": the baby's growth stage (e.g., newborn, infant, toddler, preschooler, unknown)
-  - "growth_milestone": identifiable milestones like crawling, walking, talking, sitting, standing, unknown
-  - "estimated_age": your best guess (e.g., "4-6 months", "1 year", "unknown")
-  - "notes": any other relevant observations, or empty string
+Step 1 — Detection: Does the photo contain a child aged 0-10 years?
+  - If NO: output {{}} for that photo. Stop. Do not analyse further.
+  - If YES: output the full object below.
+
+Full object fields (only when a child is present):
+  - "file_name": use exactly as given
+  - "growth_stage": newborn | infant | toddler | preschooler | child
+  - "growth_milestone": crawling | walking | talking | sitting | standing | unknown
+  - "estimated_age": e.g. "4-6 months", "2 years"
+  - "notes": one short sentence or empty string
 
 Filenames in order:
 {filenames}
 
-Respond ONLY with a valid JSON array. No markdown fences, no extra commentary.
+Return a JSON array with one element per photo ({{}} or full object). No markdown, no commentary.
 """
 
 
@@ -255,16 +274,46 @@ def _download_image_bytes(bucket: str, key: str, aws_region: str) -> bytes:
 # Bedrock bulk analysis
 # ---------------------------------------------------------------------------
 
-def _analyze_batch(
-    batch: list[dict],      # list of {"file_name": str, "bytes": bytes, "format": str}
+def _parse_json_array(raw_text: str) -> list | None:
+    """
+    Best-effort parse of a Bedrock response into a JSON array.
+
+    Strips markdown fences, then tries the cleaned text as-is and, failing that,
+    a salvaged substring from the first '[' to the last ']' (handles stray
+    commentary the model sometimes adds around the array). Returns the list or
+    None if no valid JSON array could be recovered.
+    """
+    cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text.strip())
+    cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+
+    candidates = [cleaned]
+    start, end = cleaned.find("["), cleaned.rfind("]")
+    if start != -1 and end > start:
+        candidates.append(cleaned[start : end + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, list):
+            return parsed
+
+    logger.warning("JSON parse failed | raw: %s", raw_text)
+    return None
+
+
+def _invoke_batch(
+    batch: list[dict],
     bedrock_client,
     model_id: str,
-) -> list[dict]:
+) -> list | None:
     """
-    Send a batch of up to MAX_BATCH_SIZE images to Bedrock in a single converse call.
-    Returns a list of per-image analysis dicts.
-
-    The model is asked to return a JSON array in the same order as the images provided.
+    Send one batch to Bedrock and return the parsed JSON array, or None if the
+    response wasn't a valid JSON array of the expected length. A length mismatch
+    is treated as a failure because the result is mapped to images by index —
+    a short array would silently mis-assign (and the no_child gate would then
+    flag real children as having no child).
     """
     filenames_str = "\n".join(
         f"{i + 1}. {item['file_name']}" for i, item in enumerate(batch)
@@ -295,37 +344,69 @@ def _analyze_batch(
     raw_text = response["output"]["message"]["content"][0]["text"].strip()
     logger.debug("Raw Bedrock response for batch of %d: %s", len(batch), raw_text)
 
-    # Strip markdown fences if the model wraps its output despite instructions
-    cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text)
-    cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    parsed = _parse_json_array(raw_text)
+    if parsed is not None and len(parsed) != len(batch):
+        logger.warning(
+            "Batch of %d returned %d element(s) — treating as parse failure",
+            len(batch), len(parsed),
+        )
+        return None
+    return parsed
 
-    try:
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, list):
-            raise ValueError(f"Expected JSON array, got {type(parsed).__name__}")
-    except (json.JSONDecodeError, ValueError) as exc:
-        logger.warning("JSON parse failed for batch: %s | raw: %s", exc, raw_text)
-        # Fall back: mark every item in the batch as failed
-        return [
-            {
-                "file_name": item["file_name"],
-                "photo_date": item.get("photo_date"),
-                "growth_stage": "unknown",
-                "growth_milestone": "unknown",
-                "estimated_age": "unknown",
-                "notes": "",
-                "error": f"Batch JSON parse failed: {exc}",
-            }
-            for item in batch
-        ]
 
-    # Stamp file_name and photo_date from our metadata — don't trust the model for these
+def _analyze_batch(
+    batch: list[dict],      # list of {"file_name": str, "bytes": bytes, "format": str}
+    bedrock_client,
+    model_id: str,
+) -> list[dict]:
+    """
+    Send a batch of up to MAX_BATCH_SIZE images to Bedrock in a single converse call.
+    Returns a list of per-image analysis dicts.
+
+    The model is asked to return a JSON array in the same order as the images
+    provided. If the response isn't valid JSON (or the count is wrong), the batch
+    is split in half and each half retried, so one malformed response no longer
+    dumps every image to "unknown" — only an image that still fails when isolated
+    to its own single-image call is marked failed.
+    """
+    parsed = _invoke_batch(batch, bedrock_client, model_id)
+
+    if parsed is None:
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            logger.warning(
+                "Batch of %d unparseable — splitting into %d + %d and retrying",
+                len(batch), mid, len(batch) - mid,
+            )
+            return (
+                _analyze_batch(batch[:mid], bedrock_client, model_id)
+                + _analyze_batch(batch[mid:], bedrock_client, model_id)
+            )
+        item = batch[0]
+        logger.warning(
+            "%s: invalid JSON even as a single-image batch — marking unknown",
+            item["file_name"],
+        )
+        return [{
+            "file_name": item["file_name"],
+            "photo_date": item.get("photo_date"),
+            "growth_stage": "unknown",
+            "growth_milestone": "unknown",
+            "estimated_age": "unknown",
+            "notes": "",
+            "error": "Model did not return valid JSON",
+        }]
+
+    # Stamp file_name and photo_date from our metadata — don't trust the model for these.
+    # {} means the model found no child aged 0-10; mark as skipped without further fields.
     results = []
     for i, item in enumerate(batch):
         entry = parsed[i] if i < len(parsed) else {}
         entry["file_name"] = item["file_name"]
-        # photo_date comes from EXIF (or S3 LastModified fallback), not the model
-        entry["photo_date"] = item.get("photo_date")   # ISO string or None
+        entry["photo_date"] = item.get("photo_date")
+        if not any(k for k in entry if k not in ("file_name", "photo_date")):
+            entry["growth_stage"] = "no_child"
+            logger.debug("%s: no child detected — skipped full analysis", item["file_name"])
         results.append(entry)
 
     return results
@@ -459,6 +540,9 @@ def scan_and_summarize_folder(folder_path: str) -> str:
             ]
 
         for analysis in analyses:
+            if analysis.get("growth_stage") == "no_child":
+                logger.info("Skipping %s — no child detected", analysis.get("file_name", "?"))
+                continue
             description = (
                 f"File: {analysis.get('file_name', '?')}\n"
                 f"Description: {json.dumps(analysis)}\n---"
