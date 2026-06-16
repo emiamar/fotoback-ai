@@ -36,6 +36,16 @@ try:
 except ImportError:                     # pragma: no cover
     _HAS_PIL = False
 
+# Register pillow-heif so Pillow can open HEIC/HEIF (iOS default format).
+# Once registered, Image.open() handles HEIC transparently for both EXIF
+# extraction and the resize→JPEG transcode that Bedrock requires.
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    _HAS_HEIF = True
+except ImportError:                     # pragma: no cover
+    _HAS_HEIF = False
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -82,13 +92,22 @@ def _extract_exif_date(image_bytes: bytes) -> str | None:
 # ---------------------------------------------------------------------------
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+# HEIC/HEIF (iOS default) is only listed when pillow-heif is installed — otherwise
+# Pillow can't decode it and we'd ship un-openable bytes to Bedrock. Every image is
+# transcoded to JPEG in _resize_for_bedrock before the API call, so no Bedrock-native
+# HEIC support is required.
+if _HAS_HEIF:
+    SUPPORTED_EXTENSIONS |= {".heic", ".heif"}
 
-# Bedrock Converse API requires lowercase format strings
+# Bedrock Converse API requires lowercase format strings.
+# HEIC/HEIF map to "jpeg" because they are transcoded to JPEG before upload.
 EXT_TO_FORMAT = {
     ".jpg":  "jpeg",
     ".jpeg": "jpeg",
     ".png":  "png",
     ".webp": "webp",
+    ".heic": "jpeg",
+    ".heif": "jpeg",
 }
 
 # Keep batches small — large JPEGs eat context fast even after resizing
