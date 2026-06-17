@@ -1,5 +1,7 @@
 # ── Stage 1: install dependencies (cached layer — only rebuilds when requirements.txt changes) ──
-FROM python:3.12-slim AS deps
+# Target platform matches ECS task definition (ARM64 / Graviton).
+# Always build with: docker build --platform linux/arm64 ...
+FROM --platform=linux/arm64 python:3.12-slim AS deps
 
 WORKDIR /build
 
@@ -9,7 +11,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 
 # ── Stage 2: lean runtime image ──────────────────────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM --platform=linux/arm64 python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
