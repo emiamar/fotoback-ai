@@ -30,7 +30,7 @@ resource "aws_security_group" "task_sg" {
   vpc_id      = data.aws_vpc.default.id
 
   egress {
-    description = "Allow all outbound (S3, Bedrock, ECR, CloudWatch)"
+    description = "Allow all outbound (S3, Gemini API, ECR, CloudWatch)"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -67,14 +67,17 @@ resource "aws_ecs_task_definition" "fotoback_ai" {
       # S3_BUCKET and S3_FOLDER_PATH are intentionally left empty here —
       # they are supplied per-invocation via --overrides at run-task time.
       environment = [
-        { name = "AWS_REGION", value = var.bedrock_region },
-        { name = "BEDROCK_MODEL_ID", value = var.bedrock_model_id },
-        { name = "S3_BUCKET", value = var.s3_bucket_name },
+        { name = "AWS_REGION",      value = var.aws_region },
+        { name = "GEMINI_MODEL_ID", value = var.gemini_model_id },
+        { name = "S3_BUCKET",       value = var.s3_bucket_name },
         # S3_FOLDER_PATH is always overridden at run time — left blank as default
-        { name = "S3_FOLDER_PATH", value = "" }
+        { name = "S3_FOLDER_PATH",  value = "" }
       ]
 
-      # No secrets block needed — Bedrock and S3 use the IAM task role (no API keys)
+      # GEMINI_API_KEY is injected from SSM Parameter Store at task start
+      secrets = [
+        { name = "GEMINI_API_KEY", valueFrom = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.gemini_api_key_ssm_path}" }
+      ]
 
       logConfiguration = {
         logDriver = "awslogs"

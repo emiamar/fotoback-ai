@@ -4,22 +4,16 @@ variable "aws_region" {
   default     = "ap-south-1"
 }
 
-variable "bedrock_region" {
-  description = <<-EOT
-    AWS region used by the container to call Bedrock (amazon.nova-lite-v1:0).
-    Nova Lite is available in us-east-1, us-west-2, eu-west-1.
-    If aws_region is one of those, set this to the same value.
-    For ap-south-1 deployments keep this as us-east-1 and the container will
-    make cross-region Bedrock calls automatically.
-  EOT
+variable "gemini_model_id" {
+  description = "Gemini model ID for image analysis."
   type        = string
-  default     = "us-east-1"
+  default     = "gemini-2.5-flash"
 }
 
-variable "bedrock_model_id" {
-  description = "Bedrock model ID for image analysis. Use 'us.amazon.nova-lite-v1:0' for cross-region inference."
+variable "gemini_api_key_ssm_path" {
+  description = "SSM Parameter Store path for the GEMINI_API_KEY (SecureString)."
   type        = string
-  default     = "us.amazon.nova-lite-v1:0"
+  default     = "/fotoback/gemini-api-key"
 }
 
 variable "cluster_name" {
