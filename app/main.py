@@ -116,6 +116,39 @@ def run() -> int:
                     "raw": json_str_part,
                 })
 
+    # Sort chronologically so milestone_highlight reflects true first occurrence
+    def _sort_key(a):
+        d = a.get("photo_date") or ""
+        return d
+
+    analyses.sort(key=_sort_key)
+
+    # Flag the first time each milestone appears in the timeline
+    seen_milestones: set[str] = set()
+    for a in analyses:
+        milestone = a.get("growth_milestone", "unknown")
+        if milestone and milestone != "unknown":
+            if milestone not in seen_milestones:
+                a["milestone_highlight"] = True
+                seen_milestones.add(milestone)
+            else:
+                a["milestone_highlight"] = False
+        else:
+            a["milestone_highlight"] = False
+
+    # Flag the first time each growth stage appears in the timeline
+    seen_stages: set[str] = set()
+    for a in analyses:
+        stage = a.get("growth_stage", "unknown")
+        if stage and stage != "unknown":
+            if stage not in seen_stages:
+                a["stage_highlight"] = True
+                seen_stages.add(stage)
+            else:
+                a["stage_highlight"] = False
+        else:
+            a["stage_highlight"] = False
+
     results = {
         "folder": folder_path,
         "s3_uri": s3_uri,

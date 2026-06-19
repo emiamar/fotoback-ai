@@ -20,7 +20,7 @@ resource "aws_iam_role_policy_attachment" "execution_managed" {
 
 # ── Task Role ──────────────────────────────────────────────────────────────
 # Used by the application code running inside the container.
-# Needs: S3 (read photos, write results) + Bedrock (invoke Nova Lite).
+# Needs: S3 (read photos, write results) + Secrets Manager (GEMINI_API_KEY).
 
 resource "aws_iam_role" "task_role" {
   name               = "fotoback-ai-task-role-${var.cluster_name}"
@@ -58,30 +58,25 @@ resource "aws_iam_role_policy_attachment" "task_s3" {
   policy_arn = aws_iam_policy.s3_access.arn
 }
 
-# Bedrock — invoke Nova Lite for bulk image analysis
-# Both the direct model ARN and the cross-region inference profile are included
-# so the task works regardless of whether bedrock_model_id is set to the plain
-# or "us." cross-region variant.
-resource "aws_iam_policy" "bedrock_access" {
-  name        = "fotoback-ai-bedrock-${var.cluster_name}"
-  description = "Allow fotoback-ai task to invoke Amazon Nova Lite via Bedrock"
+# SSM — execution role reads GEMINI_API_KEY at task start and injects it into the container.
+# AmazonECSTaskExecutionRolePolicy doesn't include SSM by default, so we attach a scoped policy.
+resource "aws_iam_policy" "ssm_access" {
+  name        = "fotoback-ai-ssm-${var.cluster_name}"
+  description = "Allow fotoback-ai execution role to read Gemini API key from SSM"
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Effect = "Allow"
-        Action = ["bedrock:InvokeModel"]
-        Resource = [
-          "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0",
-          "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/us.amazon.nova-lite-v1:0"
-        ]
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameters"]
+        Resource = ["arn:aws:ssm:${var.aws_region}:*:parameter${var.sa_key_ssm_path}"]
       }
     ]
   })
 }
 
-resource "aws_iam_role_policy_attachment" "task_bedrock" {
-  role       = aws_iam_role.task_role.name
-  policy_arn = aws_iam_policy.bedrock_access.arn
+resource "aws_iam_role_policy_attachment" "execution_ssm" {
+  role       = aws_iam_role.execution_role.name
+  policy_arn = aws_iam_policy.ssm_access.arn
 }

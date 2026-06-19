@@ -1,9 +1,13 @@
 # Copy to terraform.tfvars and adjust values.
 # DO NOT commit terraform.tfvars — it may contain sensitive defaults.
 
-aws_region       = "ap-south-1"
-bedrock_region   = "us-east-1"           # Nova Lite is not in ap-south-1
-bedrock_model_id = "us.amazon.nova-lite-v1:0"   # cross-region inference profile
+aws_region              = "ap-south-1"
+gemini_model_id         = "gemini-2.5-flash"
+
+# SSM path where the Gemini API key is stored as a SecureString.
+# Create it: aws ssm put-parameter --name /fotoback/gemini-api-key \
+#              --value "AIza..." --type SecureString --region ap-south-1
+gemini_api_key_ssm_path = "/fotoback/gemini-api-key"
 
 cluster_name     = "fotoback-ai-cluster"
 s3_bucket_name   = "fotoback-backups3"
