@@ -387,7 +387,7 @@ def scan_and_summarize_folder(folder_path: str) -> str:
         A multi-line string summarising all photos.
     """
     aws_region = os.environ.get("AWS_REGION", "us-east-1")
-    model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.0-flash")
+    model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.5-flash")
 
     # ---- Parse input path ----
     if folder_path.startswith("s3://"):
