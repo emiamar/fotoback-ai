@@ -373,11 +373,21 @@ def _analyze_batch(
             "error": "Model did not return valid JSON",
         }]
 
+    # Stamp file_name and photo_date from our metadata — don't trust the model for these.
+    # {} means the model found no child aged 0-10; mark as skipped without further fields.
+    _STR_FIELDS = {"growth_stage", "growth_milestone", "estimated_age", "notes"}
     results = []
     for i, item in enumerate(batch):
         entry = parsed[i] if i < len(parsed) else {}
         entry["file_name"] = item["file_name"]
         entry["photo_date"] = item.get("photo_date")
+        # Bedrock occasionally returns {} as a field value instead of a string or null.
+        # Normalise any non-string value in string fields to None so downstream JSON
+        # consumers (e.g. Swift JSONDecoder for String?) don't hit a typeMismatch error.
+        for field in _STR_FIELDS:
+            val = entry.get(field)
+            if val is not None and not isinstance(val, str):
+                entry[field] = None
         if not any(k for k in entry if k not in ("file_name", "photo_date")):
             entry["growth_stage"] = "no_child"
             logger.debug("%s: no child detected — skipped full analysis", item["file_name"])
