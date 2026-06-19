@@ -7,13 +7,25 @@ variable "aws_region" {
 variable "gemini_model_id" {
   description = "Gemini model ID for image analysis."
   type        = string
-  default     = "gemini-2.5-flash"
+  default     = "gemini-2.0-flash"
 }
 
-variable "gemini_api_key_ssm_path" {
-  description = "SSM Parameter Store path for the GEMINI_API_KEY (SecureString)."
+variable "sa_key_ssm_path" {
+  description = "SSM Parameter Store path for the GCP service account JSON key (SecureString)."
   type        = string
-  default     = "/fotoback/gemini-api-key"
+  default     = "/fotoback/baby-analysis-sa-key"
+}
+
+variable "google_cloud_project" {
+  description = "GCP project ID where Vertex AI (Gemini) is enabled."
+  type        = string
+  default     = "fotoback"
+}
+
+variable "google_cloud_location" {
+  description = "GCP region for Vertex AI inference."
+  type        = string
+  default     = "us-central1"
 }
 
 variable "cluster_name" {

@@ -70,7 +70,7 @@ resource "aws_iam_policy" "ssm_access" {
       {
         Effect   = "Allow"
         Action   = ["ssm:GetParameters"]
-        Resource = ["arn:aws:ssm:${var.aws_region}:*:parameter${var.gemini_api_key_ssm_path}"]
+        Resource = ["arn:aws:ssm:${var.aws_region}:*:parameter${var.sa_key_ssm_path}"]
       }
     ]
   })

@@ -67,16 +67,17 @@ resource "aws_ecs_task_definition" "fotoback_ai" {
       # S3_BUCKET and S3_FOLDER_PATH are intentionally left empty here —
       # they are supplied per-invocation via --overrides at run-task time.
       environment = [
-        { name = "AWS_REGION",      value = var.aws_region },
-        { name = "GEMINI_MODEL_ID", value = var.gemini_model_id },
-        { name = "S3_BUCKET",       value = var.s3_bucket_name },
-        # S3_FOLDER_PATH is always overridden at run time — left blank as default
-        { name = "S3_FOLDER_PATH",  value = "" }
+        { name = "AWS_REGION",            value = var.aws_region },
+        { name = "GEMINI_MODEL_ID",       value = var.gemini_model_id },
+        { name = "GOOGLE_CLOUD_PROJECT",  value = var.google_cloud_project },
+        { name = "GOOGLE_CLOUD_LOCATION", value = var.google_cloud_location },
+        { name = "S3_BUCKET",             value = var.s3_bucket_name },
+        { name = "S3_FOLDER_PATH",        value = "" }
       ]
 
-      # GEMINI_API_KEY is injected from SSM Parameter Store at task start
+      # GCP service account JSON injected from SSM at task start
       secrets = [
-        { name = "GEMINI_API_KEY", valueFrom = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.gemini_api_key_ssm_path}" }
+        { name = "GOOGLE_APPLICATION_CREDENTIALS_JSON", valueFrom = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.sa_key_ssm_path}" }
       ]
 
       logConfiguration = {

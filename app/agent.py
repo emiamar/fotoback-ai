@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 import boto3
 from botocore.config import Config
+from google.oauth2 import service_account
 
 try:
     from PIL import Image
@@ -212,14 +213,29 @@ def _download_image_bytes(bucket: str, key: str, aws_region: str) -> bytes:
 # ---------------------------------------------------------------------------
 
 def _build_gemini_client(model_id: str):
-    """Build a Gemini client using GEMINI_API_KEY injected from SSM at task start."""
+    """
+    Build a Gemini client via Vertex AI using a service account injected from SSM.
+    Falls back to ADC if GOOGLE_APPLICATION_CREDENTIALS_JSON is not set (local dev).
+    """
     from google import genai
 
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise EnvironmentError("GEMINI_API_KEY environment variable is not set")
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "us-central1")
 
-    client = genai.Client(api_key=api_key)
+    if not project:
+        raise EnvironmentError("GOOGLE_CLOUD_PROJECT environment variable is not set")
+
+    sa_json_str = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+    if sa_json_str:
+        sa_info = json.loads(sa_json_str)
+        credentials = service_account.Credentials.from_service_account_info(
+            sa_info,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
+        client = genai.Client(vertexai=True, project=project, location=location, credentials=credentials)
+    else:
+        client = genai.Client(vertexai=True, project=project, location=location)
+
     return client, model_id
 
 
@@ -285,8 +301,6 @@ def _invoke_batch(
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             max_output_tokens=2048,
-            # Disable thinking budget for structured JSON tasks — faster and cheaper
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
         ),
     )
 
@@ -373,7 +387,7 @@ def scan_and_summarize_folder(folder_path: str) -> str:
         A multi-line string summarising all photos.
     """
     aws_region = os.environ.get("AWS_REGION", "us-east-1")
-    model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.5-flash")
+    model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.0-flash")
 
     # ---- Parse input path ----
     if folder_path.startswith("s3://"):
