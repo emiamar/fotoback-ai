@@ -110,7 +110,23 @@ Step 1 — Detection: Does the photo contain a child aged 0-10 years?
 Full object fields (only when a child is present):
   - "file_name": use exactly as given
   - "growth_stage": newborn | infant | toddler | preschooler | child
-  - "growth_milestone": crawling | walking | talking | sitting | standing | unknown
+  - "growth_milestone": ONE of the values below — or "unknown"
+      IMPORTANT — milestone rules:
+      · Only set a milestone if the child is ACTIVELY AND VISIBLY doing it in THIS photo.
+      · Never infer a milestone from the child's age, posture, or clothing alone.
+      · When in doubt, use "unknown". It is always better to say unknown than to guess.
+
+      Allowed values and their strict visual criteria:
+      · "sitting"           — child sitting unsupported on a flat surface (NOT in a car seat, stroller, or on an adult's lap).
+      · "crawling"          — child on hands and knees, visibly crawling or in crawling position.
+      · "standing"          — child standing upright on their own feet with NO adult holding or supporting them.
+      · "walking"           — child visibly mid-step, walking upright ON THEIR OWN. Do NOT set if carried, held, or just standing.
+      · "talking"           — child is clearly speaking or interacting verbally (e.g. mouth open mid-speech). Do NOT infer from age.
+      · "swimming"          — child is in water and visibly swimming or learning to swim (pool/ocean, with or without floats).
+      · "cycling_with_help" — child on a bicycle or balance bike WITH training wheels OR an adult visibly holding the bike/seat.
+      · "cycling"           — child riding a bicycle INDEPENDENTLY with no training wheels and no adult holding.
+      · "skating"           — child on ice skates or roller skates/blades, visibly skating.
+      · "scootering"        — child riding a kick scooter or motorised scooter.
   - "estimated_age": e.g. "4-6 months", "2 years"
   - "notes": one short sentence or empty string
 
