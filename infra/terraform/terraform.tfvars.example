@@ -11,6 +11,11 @@ gemini_api_key_ssm_path = "/fotoback/gemini-api-key"
 
 cluster_name     = "fotoback-ai-cluster"
 s3_bucket_name   = "fotoback-backups3"
+
+# All S3 buckets the task role may read/write — one per environment (dev,
+# stage, ...). Every run-task invocation overrides S3_BUCKET at call time,
+# so the IAM policy must allow all of them up front.
+s3_bucket_names  = ["fotoback-backups3"]
 ecr_repo_name    = "fotoback/ai"
 
 container_cpu    = 512

@@ -44,10 +44,9 @@ resource "aws_iam_policy" "s3_access" {
           "s3:GetObject",
           "s3:PutObject"
         ]
-        Resource = [
-          "arn:aws:s3:::${var.s3_bucket_name}",
-          "arn:aws:s3:::${var.s3_bucket_name}/*"
-        ]
+        Resource = flatten([
+          for b in var.s3_bucket_names : ["arn:aws:s3:::${b}", "arn:aws:s3:::${b}/*"]
+        ])
       }
     ]
   })

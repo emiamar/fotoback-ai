@@ -35,9 +35,15 @@ variable "cluster_name" {
 }
 
 variable "s3_bucket_name" {
-  description = "S3 bucket containing user photo folders"
+  description = "S3 bucket containing user photo folders (baked in as the task definition's default S3_BUCKET env var)"
   type        = string
   default     = "fotoback-backups3"
+}
+
+variable "s3_bucket_names" {
+  description = "All S3 buckets the task role may read/write — one per environment (dev, stage, ...). Every run-task invocation overrides S3_BUCKET at call time, so the IAM policy must allow all of them up front."
+  type        = list(string)
+  default     = []
 }
 
 variable "ecr_repo_name" {
