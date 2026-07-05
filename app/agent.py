@@ -186,6 +186,26 @@ def _get_s3_photo_date(bucket: str, key: str, s3_client) -> str | None:
         return None
 
 
+_DATE_PREFIX_RE = re.compile(r"^\d{4}/\d{2}/")
+
+
+def _filename_from_key(key: str, norm_prefix: str) -> str:
+    """Recover the backend's original BackupFile.filename from an S3 key.
+
+    Keys are written as "<user_uuid>/<date_prefix><filename>" (see
+    fotoback-backend/fotoback/s3util/multipart_views.py), where date_prefix is
+    either "" or "YYYY/MM/" and filename itself may legitimately contain
+    slashes (e.g. "<asset-uuid>/L0/001.jpeg" for photos with no original
+    filename). Naively taking the last path segment collapses every such
+    filename down to the same ambiguous basename ("001.jpeg"), which is
+    exactly the disambiguation the ID-based naming scheme exists to avoid —
+    so strip only the known user_uuid and optional date-prefix segments,
+    keeping everything else intact.
+    """
+    relative = key[len(norm_prefix):]
+    return _DATE_PREFIX_RE.sub("", relative, count=1)
+
+
 def _list_image_keys(bucket: str, prefix: str, aws_region: str) -> list[dict]:
     s3 = _build_s3_client(aws_region)
     paginator = s3.get_paginator("list_objects_v2")
@@ -207,6 +227,7 @@ def _list_image_keys(bucket: str, prefix: str, aws_region: str) -> list[dict]:
                 s3_photo_date = _get_s3_photo_date(bucket, key, s3)
                 results.append({
                     "key": key,
+                    "filename": _filename_from_key(key, norm_prefix),
                     "ext": ext,
                     "s3_last_modified": s3_ts,
                     "s3_photo_date": s3_photo_date,
@@ -426,7 +447,7 @@ def scan_and_summarize_folder(folder_path: str) -> str:
         if not local.exists() or not local.is_dir():
             return f"Error: The directory {folder_path} does not exist."
         image_entries = [
-            {"key": str(f), "ext": f.suffix.lower()}
+            {"key": str(f), "filename": f.name, "ext": f.suffix.lower()}
             for f in local.iterdir()
             if f.suffix.lower() in SUPPORTED_EXTENSIONS
         ]
@@ -450,7 +471,7 @@ def scan_and_summarize_folder(folder_path: str) -> str:
     for entry in image_entries:
         key = entry["key"]
         ext = entry["ext"]
-        file_name = key.split("/")[-1]
+        file_name = entry["filename"]
         s3_photo_date = entry.get("s3_photo_date")
         s3_fallback_date = entry.get("s3_last_modified")
 
