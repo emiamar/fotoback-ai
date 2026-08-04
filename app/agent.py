@@ -306,6 +306,12 @@ def _parse_json_array(raw_text: str) -> list | None:
 
     Strips markdown fences, then tries cleaned text as-is and, failing that,
     a salvaged substring from the first '[' to the last ']'.
+
+    A bare object is accepted and wrapped as a single-element array: for a
+    one-image batch the model routinely answers with the element itself
+    ({} for "no child") rather than the [{}] the prompt asks for. Treating
+    that as a parse failure marked genuinely-childless photos as errored
+    "unknown" instead of correctly skipping them.
     """
     cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text.strip())
     cleaned = re.sub(r"\n?```$", "", cleaned).strip()
@@ -314,6 +320,9 @@ def _parse_json_array(raw_text: str) -> list | None:
     start, end = cleaned.find("["), cleaned.rfind("]")
     if start != -1 and end > start:
         candidates.append(cleaned[start : end + 1])
+    obj_start, obj_end = cleaned.find("{"), cleaned.rfind("}")
+    if obj_start != -1 and obj_end > obj_start:
+        candidates.append(cleaned[obj_start : obj_end + 1])
 
     for candidate in candidates:
         try:
@@ -322,6 +331,8 @@ def _parse_json_array(raw_text: str) -> list | None:
             continue
         if isinstance(parsed, list):
             return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
 
     logger.warning("JSON parse failed | raw: %s", raw_text)
     return None
