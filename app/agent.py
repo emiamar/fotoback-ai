@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -338,6 +339,49 @@ def _parse_json_array(raw_text: str) -> list | None:
     return None
 
 
+# Gemini rate-limit handling. A 200-photo run hit 30 HTTP 429s with no retry
+# at all — those photos came back "unknown" and were simply re-billed on the
+# next run. Retrying in-place is much cheaper than re-uploading and
+# re-analysing them later.
+_MAX_RATE_LIMIT_RETRIES = 5
+_INITIAL_BACKOFF_SECONDS = 2.0
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """True for quota/rate-limit errors worth retrying.
+
+    Matched on the message rather than an exception type: google-genai raises
+    a generic ClientError for 429, and the status code is only reliably
+    available in the string form.
+    """
+    text = str(exc)
+    return "429" in text or "RESOURCE_EXHAUSTED" in text
+
+
+def _generate_with_backoff(gemini_client, **kwargs):
+    """generate_content with exponential backoff on 429 only.
+
+    Deliberately narrow: any other failure propagates immediately, so a bad
+    request or auth problem still fails fast instead of being retried five
+    times. Backoff is 2s, 4s, 8s, 16s, 32s — roughly a minute total, which is
+    well inside the ECS task's lifetime and short beside the cost of losing
+    the batch.
+    """
+    delay = _INITIAL_BACKOFF_SECONDS
+    for attempt in range(_MAX_RATE_LIMIT_RETRIES):
+        try:
+            return gemini_client.models.generate_content(**kwargs)
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt == _MAX_RATE_LIMIT_RETRIES - 1:
+                raise
+            logger.warning(
+                "Gemini rate-limited (attempt %d/%d) — retrying in %.0fs",
+                attempt + 1, _MAX_RATE_LIMIT_RETRIES, delay,
+            )
+            time.sleep(delay)
+            delay *= 2
+
+
 def _invoke_batch(
     batch: list[dict],
     gemini_client,
@@ -367,7 +411,8 @@ def _invoke_batch(
         ))
     parts.append(types.Part.from_text(text=user_text))
 
-    response = gemini_client.models.generate_content(
+    response = _generate_with_backoff(
+        gemini_client,
         model=model_id,
         contents=parts,
         config=types.GenerateContentConfig(
