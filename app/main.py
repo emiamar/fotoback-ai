@@ -45,16 +45,28 @@ Environment variables (set via --overrides at `aws ecs run-task` time):
     AWS_REGION       — AWS region for both S3 and Gemini/Vertex AI calls
                        (default: us-east-1).
     GEMINI_MODEL_ID  — Override the Gemini model ID (default: gemini-2.5-flash)
+    FOTOBACK_BACKEND_URL, FOTOBACK_INTERNAL_SECRET
+                     — Enable reporting per-photo child verdicts back to the
+                       backend (POST /api/ai/internal/child-status/, HMAC
+                       signed) so photos containing no child are never
+                       offered for analysis again. Both must be set;
+                       omitting them simply skips reporting, which is why
+                       local runs need no extra configuration. Best-effort:
+                       results are already durable in S3 before this fires,
+                       so a failure logs and the task still exits 0.
 
 Auth: No API keys needed — S3/Vertex AI auth via ECS task IAM role.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import sys
 
 import boto3
+import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -106,6 +118,98 @@ def _download_existing_results(bucket: str, key: str, aws_region: str) -> list[d
         return []
 
 
+def _post_child_status(
+    user_uuid: str,
+    records: list[dict],
+    backend_url: str,
+    internal_secret: str,
+) -> bool:
+    """
+    POST per-photo child verdicts to /api/ai/internal/child-status/ with an
+    HMAC-SHA256 signature, so the backend can stop offering those photos for
+    analysis. Signature scheme matches verify_hmac_signature in
+    fotoback-backend/fotoback/hmac_utils.py — hex HMAC over the raw body.
+
+    Serialise once and pass `data=body_bytes` (never `json=payload`): the
+    signed bytes must be byte-identical to what Django reads back as
+    request.body, and letting requests re-serialise would break that.
+
+    Returns True on success. Failure is NOT fatal to the task: by the time
+    this runs the results are already durable in S3, so the only cost of a
+    dropped call is that those photos get re-analysed on the next run — which
+    is exactly why the backend keeps its analysis_results.json skip-list as
+    well.
+    """
+    url = backend_url.rstrip("/") + "/api/ai/internal/child-status/"
+    payload = {"user_uuid": user_uuid, "records": records}
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    signature = hmac.new(
+        internal_secret.encode("utf-8"),
+        body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+    try:
+        resp = requests.post(
+            url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "X-Fotoback-Signature": signature,
+            },
+            timeout=30,
+        )
+        if resp.ok:
+            logger.info("Child-status sync succeeded: %s", resp.text[:300])
+            return True
+        logger.error("Child-status sync failed %d: %s", resp.status_code, resp.text[:500])
+        return False
+    except Exception as exc:
+        logger.error("Child-status sync request error: %s", exc)
+        return False
+
+
+def _build_child_status_records(
+    run_analyses: list[dict],
+    manifest_items: list[dict],
+) -> list[dict]:
+    """Map this run's results onto {backup_id, status} verdicts.
+
+    Only photos Gemini actually reached a conclusion about are reported:
+
+      * growth_stage == "no_child"  -> no_child
+      * any other successful entry  -> has_child
+      * entry carrying an `error`   -> reported as nothing, so the row stays
+        "pending" server-side and is retried on the next run
+      * in the manifest but with no entry at all (e.g. the tmp object failed
+        to download) -> also nothing. This is why agent.py emits no_child
+        rather than dropping it: without that, "no entry" would be ambiguous
+        between "no child" and "never analysed", and guessing wrong would
+        permanently exclude a real baby photo from the timeline.
+
+    Entries from previous runs are not in `run_analyses`, so already-reported
+    photos are never re-sent.
+    """
+    backup_id_by_name = {
+        item["file_name"]: item["backup_id"]
+        for item in manifest_items
+        if item.get("file_name") and item.get("backup_id") is not None
+    }
+    if not backup_id_by_name:
+        # Manifest predates backup_id (older backend) — nothing to map onto.
+        return []
+
+    records = []
+    for analysis in run_analyses:
+        name = analysis.get("file_name")
+        backup_id = backup_id_by_name.get(name)
+        if backup_id is None or analysis.get("error"):
+            continue
+        status = "no_child" if analysis.get("growth_stage") == "no_child" else "has_child"
+        records.append({"backup_id": backup_id, "status": status})
+    return records
+
+
 def _cleanup_tmp_manifest(bucket: str, manifest_key: str, aws_region: str) -> None:
     """Delete the manifest's tmp_key objects + the manifest itself (best-effort)."""
     cfg = Config(signature_version="s3v4")
@@ -143,6 +247,10 @@ def run() -> int:
     results_bucket = os.environ.get("RESULTS_BUCKET", "").strip() or bucket
     output_key_override = os.environ.get("OUTPUT_S3_KEY", "").strip()
     tmp_cleanup = os.environ.get("TMP_CLEANUP", "").strip().lower() in ("1", "true", "yes")
+    # Both optional: absent means "skip child-status reporting", so local and
+    # legacy runs behave exactly as before.
+    backend_url = os.environ.get("FOTOBACK_BACKEND_URL", "").strip()
+    internal_secret = os.environ.get("FOTOBACK_INTERNAL_SECRET", "").strip()
 
     # ---- Validate required env vars ----
     missing = [name for name, val in [("S3_BUCKET", bucket)] if not val]
@@ -199,6 +307,17 @@ def run() -> int:
                     "file_name": file_line.replace("File:", "").strip(),
                     "raw": json_str_part,
                 })
+
+    # ---- Split off this run's no_child results ----
+    # agent.py emits these so the verdict can be reported back to the backend
+    # (see _build_child_status_records), but they are deliberately kept out of
+    # analysis_results.json: that file drives the timeline UI, and an entry
+    # for a photo with no child in it has nothing to show.
+    run_analyses = analyses
+    analyses = [a for a in run_analyses if a.get("growth_stage") != "no_child"]
+    no_child_count = len(run_analyses) - len(analyses)
+    if no_child_count:
+        logger.info("%d photo(s) contained no child — excluded from results", no_child_count)
 
     # ---- Merge with any previously-persisted results ----
     # A no-op on a full folder-listing rescan (nothing new to merge beyond
@@ -269,7 +388,42 @@ def run() -> int:
         # Not fatal — results are already in CloudWatch Logs
         logger.error("Failed to upload results to S3 (available in stdout above): %s", exc)
 
+    # ---- Report per-photo child verdicts to the backend (manifest mode) ----
+    # Deliberately after the S3 upload: results are the primary artefact, and
+    # this call is best-effort. Skipped entirely when the backend URL/secret
+    # are absent (local runs) — the only consequence is that childless photos
+    # keep being offered for analysis.
+    if manifest_key and backend_url and internal_secret:
+        try:
+            manifest_items = _download_manifest(bucket, manifest_key, aws_region)
+        except Exception as exc:
+            logger.warning("Could not re-read manifest for child-status reporting: %s", exc)
+            manifest_items = []
+
+        user_uuid = ""
+        if manifest_items:
+            try:
+                cfg = Config(signature_version="s3v4")
+                s3 = boto3.client("s3", region_name=aws_region, config=cfg)
+                obj = s3.get_object(Bucket=bucket, Key=manifest_key)
+                user_uuid = json.loads(obj["Body"].read().decode("utf-8")).get("user_uuid", "")
+            except Exception as exc:
+                logger.warning("Could not read user_uuid from manifest: %s", exc)
+
+        records = _build_child_status_records(run_analyses, manifest_items)
+        if user_uuid and records:
+            _post_child_status(user_uuid, records, backend_url, internal_secret)
+        elif not records:
+            logger.info("No child verdicts to report for this run")
+    elif manifest_key:
+        logger.info(
+            "FOTOBACK_BACKEND_URL/FOTOBACK_INTERNAL_SECRET not set — skipping "
+            "child-status reporting; childless photos will be re-analysed"
+        )
+
     # ---- Clean up tmp bucket (manifest mode only, best-effort) ----
+    # Runs last: _build_child_status_records needs the manifest, and cleanup
+    # deletes it.
     if tmp_cleanup and manifest_key and upload_succeeded:
         _cleanup_tmp_manifest(bucket, manifest_key, aws_region)
 

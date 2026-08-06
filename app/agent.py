@@ -485,9 +485,14 @@ def _run_batches(items: list[dict], gemini_client, model_id: str) -> str:
             ]
 
         for analysis in analyses:
-            if analysis.get("growth_stage") == "no_child":
-                logger.info("Skipping %s — no child detected", analysis.get("file_name", "?"))
-                continue
+            # no_child entries are emitted here rather than dropped, and are
+            # filtered out by main.py before analysis_results.json is written
+            # (so the persisted results are unchanged). The caller needs to
+            # see them: it reports "no child present" back to the backend so
+            # the photo is never re-analysed. Dropping them here would make a
+            # no_child indistinguishable from a photo that failed to download
+            # — and marking a download failure as no_child would exclude a
+            # real baby photo from the timeline permanently.
             description = (
                 f"File: {analysis.get('file_name', '?')}\n"
                 f"Description: {json.dumps(analysis)}\n---"
