@@ -17,6 +17,18 @@ Everything else is preserved from the original:
   - JSON schema: file_name, growth_stage, growth_milestone
   - supported_extensions set
   - Per-image error isolation pattern
+
+E2E-encryption compatibility (see docs/timeline-sequence-e2e-proposal.md in
+fotoback-backend): this container can never decrypt anything itself, so it
+always expects plaintext image bytes. Two ways to feed it:
+  - scan_and_summarize_folder() — lists an S3 prefix directly (legacy /
+    local-dev path, or any non-E2E bucket).
+  - scan_and_summarize_manifest() — reads a manifest of {tmp_key, file_name,
+    photo_date} entries from a short-lived tmp bucket (mirrors the wardrobe
+    pipeline's S3_MANIFEST_KEY), for the E2E flow where the client has
+    already decrypted (or freshly generated) and uploaded plaintext.
+  - SKIP_RESIZE env var (checked by both paths) skips _resize_image() when
+    the caller guarantees pre-sized input.
 """
 
 import io
@@ -24,6 +36,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -245,6 +258,18 @@ def _download_image_bytes(bucket: str, key: str, aws_region: str) -> bytes:
     return data
 
 
+def _download_manifest(bucket: str, manifest_key: str, aws_region: str) -> list[dict]:
+    """
+    Read the E2E tmp-bucket manifest written by the backend's TRIGGER endpoint
+    (mirrors the wardrobe pipeline's S3_MANIFEST_KEY). Each item is
+    {"tmp_key": ..., "file_name": ..., "photo_date": ...}.
+    """
+    s3 = _build_s3_client(aws_region)
+    obj = s3.get_object(Bucket=bucket, Key=manifest_key)
+    manifest = json.loads(obj["Body"].read().decode("utf-8"))
+    return manifest.get("items", [])
+
+
 # ---------------------------------------------------------------------------
 # Gemini inference
 # ---------------------------------------------------------------------------
@@ -282,6 +307,12 @@ def _parse_json_array(raw_text: str) -> list | None:
 
     Strips markdown fences, then tries cleaned text as-is and, failing that,
     a salvaged substring from the first '[' to the last ']'.
+
+    A bare object is accepted and wrapped as a single-element array: for a
+    one-image batch the model routinely answers with the element itself
+    ({} for "no child") rather than the [{}] the prompt asks for. Treating
+    that as a parse failure marked genuinely-childless photos as errored
+    "unknown" instead of correctly skipping them.
     """
     cleaned = re.sub(r"^```[a-z]*\n?", "", raw_text.strip())
     cleaned = re.sub(r"\n?```$", "", cleaned).strip()
@@ -290,6 +321,9 @@ def _parse_json_array(raw_text: str) -> list | None:
     start, end = cleaned.find("["), cleaned.rfind("]")
     if start != -1 and end > start:
         candidates.append(cleaned[start : end + 1])
+    obj_start, obj_end = cleaned.find("{"), cleaned.rfind("}")
+    if obj_start != -1 and obj_end > obj_start:
+        candidates.append(cleaned[obj_start : obj_end + 1])
 
     for candidate in candidates:
         try:
@@ -298,9 +332,54 @@ def _parse_json_array(raw_text: str) -> list | None:
             continue
         if isinstance(parsed, list):
             return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
 
     logger.warning("JSON parse failed | raw: %s", raw_text)
     return None
+
+
+# Gemini rate-limit handling. A 200-photo run hit 30 HTTP 429s with no retry
+# at all — those photos came back "unknown" and were simply re-billed on the
+# next run. Retrying in-place is much cheaper than re-uploading and
+# re-analysing them later.
+_MAX_RATE_LIMIT_RETRIES = 5
+_INITIAL_BACKOFF_SECONDS = 2.0
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """True for quota/rate-limit errors worth retrying.
+
+    Matched on the message rather than an exception type: google-genai raises
+    a generic ClientError for 429, and the status code is only reliably
+    available in the string form.
+    """
+    text = str(exc)
+    return "429" in text or "RESOURCE_EXHAUSTED" in text
+
+
+def _generate_with_backoff(gemini_client, **kwargs):
+    """generate_content with exponential backoff on 429 only.
+
+    Deliberately narrow: any other failure propagates immediately, so a bad
+    request or auth problem still fails fast instead of being retried five
+    times. Backoff is 2s, 4s, 8s, 16s, 32s — roughly a minute total, which is
+    well inside the ECS task's lifetime and short beside the cost of losing
+    the batch.
+    """
+    delay = _INITIAL_BACKOFF_SECONDS
+    for attempt in range(_MAX_RATE_LIMIT_RETRIES):
+        try:
+            return gemini_client.models.generate_content(**kwargs)
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt == _MAX_RATE_LIMIT_RETRIES - 1:
+                raise
+            logger.warning(
+                "Gemini rate-limited (attempt %d/%d) — retrying in %.0fs",
+                attempt + 1, _MAX_RATE_LIMIT_RETRIES, delay,
+            )
+            time.sleep(delay)
+            delay *= 2
 
 
 def _invoke_batch(
@@ -332,7 +411,8 @@ def _invoke_batch(
         ))
     parts.append(types.Part.from_text(text=user_text))
 
-    response = gemini_client.models.generate_content(
+    response = _generate_with_backoff(
+        gemini_client,
         model=model_id,
         contents=parts,
         config=types.GenerateContentConfig(
@@ -417,6 +497,61 @@ def _analyze_batch(
     return results
 
 
+def _run_batches(items: list[dict], gemini_client, model_id: str) -> str:
+    """
+    Shared batch-analysis loop used by both scan_and_summarize_folder() and
+    scan_and_summarize_manifest(): sends `items` to Gemini in chunks of
+    MAX_BATCH_SIZE and returns the aggregated "File: ...\\nDescription: ...\\n---"
+    summary string.
+    """
+    individual_descriptions = []
+
+    for batch_start in range(0, len(items), MAX_BATCH_SIZE):
+        batch = items[batch_start : batch_start + MAX_BATCH_SIZE]
+        print(
+            f"[Tool] Analyzing batch {batch_start // MAX_BATCH_SIZE + 1} "
+            f"({len(batch)} images) via Gemini {model_id} ..."
+        )
+        try:
+            analyses = _analyze_batch(batch, gemini_client, model_id)
+        except Exception as exc:
+            print(f"[Tool Error] Gemini call failed for batch: {exc}")
+            analyses = [
+                {
+                    "file_name": item["file_name"],
+                    "photo_date": item.get("photo_date"),
+                    "growth_stage": "unknown",
+                    "growth_milestone": "unknown",
+                    "estimated_age": "unknown",
+                    "notes": "",
+                    "error": str(exc),
+                }
+                for item in batch
+            ]
+
+        for analysis in analyses:
+            # no_child entries are emitted here rather than dropped, and are
+            # filtered out by main.py before analysis_results.json is written
+            # (so the persisted results are unchanged). The caller needs to
+            # see them: it reports "no child present" back to the backend so
+            # the photo is never re-analysed. Dropping them here would make a
+            # no_child indistinguishable from a photo that failed to download
+            # — and marking a download failure as no_child would exclude a
+            # real baby photo from the timeline permanently.
+            description = (
+                f"File: {analysis.get('file_name', '?')}\n"
+                f"Description: {json.dumps(analysis)}\n---"
+            )
+            print(description)
+            individual_descriptions.append(description)
+
+    return "\n".join(individual_descriptions)
+
+
+def _skip_resize_enabled() -> bool:
+    return os.environ.get("SKIP_RESIZE", "").strip().lower() in ("1", "true", "yes")
+
+
 # ---------------------------------------------------------------------------
 # Public API — preserved signature from fotoback-agent/fotoback/agent.py
 # ---------------------------------------------------------------------------
@@ -435,6 +570,7 @@ def scan_and_summarize_folder(folder_path: str) -> str:
     """
     aws_region = os.environ.get("AWS_REGION", "us-east-1")
     model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.5-flash")
+    skip_resize = _skip_resize_enabled()
 
     # ---- Parse input path ----
     if folder_path.startswith("s3://"):
@@ -495,7 +631,8 @@ def scan_and_summarize_folder(folder_path: str) -> str:
                 if photo_date:
                     logger.info("%s: no EXIF or iOS metadata — using S3 LastModified (%s)", file_name, photo_date)
 
-            img_bytes = _resize_image(img_bytes)
+            if not skip_resize:
+                img_bytes = _resize_image(img_bytes)
 
             items.append({
                 "file_name": file_name,
@@ -514,40 +651,73 @@ def scan_and_summarize_folder(folder_path: str) -> str:
     except EnvironmentError as exc:
         return f"Error: {exc}"
 
-    individual_descriptions = []
+    return _run_batches(items, gemini_client, model_id)
 
-    for batch_start in range(0, len(items), MAX_BATCH_SIZE):
-        batch = items[batch_start : batch_start + MAX_BATCH_SIZE]
-        print(
-            f"[Tool] Analyzing batch {batch_start // MAX_BATCH_SIZE + 1} "
-            f"({len(batch)} images) via Gemini {model_id} ..."
-        )
+
+def scan_and_summarize_manifest(bucket: str, manifest_key: str) -> str:
+    """
+    Manifest-driven variant of scan_and_summarize_folder(), for the E2E
+    tmp-bucket flow (mirrors the wardrobe pipeline's S3_MANIFEST_KEY):
+    reads a list of {tmp_key, file_name, photo_date} entries — already
+    plaintext and (typically) pre-sized by the client — instead of listing
+    an S3 prefix directly.
+
+    Args:
+        bucket: The tmp bucket (S3_BUCKET) the manifest and its referenced
+            tmp_key objects live in.
+        manifest_key: S3 key of the manifest JSON (S3_MANIFEST_KEY).
+
+    Returns:
+        A multi-line string summarising all photos (same format as
+        scan_and_summarize_folder()).
+    """
+    aws_region = os.environ.get("AWS_REGION", "us-east-1")
+    model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.5-flash")
+    skip_resize = _skip_resize_enabled()
+
+    print(f"\n[Tool Execution] Reading manifest: s3://{bucket}/{manifest_key}")
+    try:
+        manifest_items = _download_manifest(bucket, manifest_key, aws_region)
+    except Exception as exc:
+        return f"Error reading manifest: {exc}"
+
+    if not manifest_items:
+        return "No items found in manifest."
+
+    items = []
+    for entry in manifest_items:
+        tmp_key = entry.get("tmp_key")
+        file_name = entry.get("file_name") or entry.get("sync_name")
+        manifest_photo_date = entry.get("photo_date")
+        if not tmp_key or not file_name:
+            print(f"[Tool Error] Skipping malformed manifest entry: {entry}")
+            continue
+
+        print(f"[Tool] Downloading: {file_name}")
         try:
-            analyses = _analyze_batch(batch, gemini_client, model_id)
+            img_bytes = _download_image_bytes(bucket, tmp_key, aws_region)
+
+            # EXIF (if the client-uploaded JPEG kept it) refines the manifest's
+            # own photo_date; otherwise trust what the backend supplied.
+            photo_date = _extract_exif_date(img_bytes) or manifest_photo_date
+
+            if not skip_resize:
+                img_bytes = _resize_image(img_bytes)
+
+            items.append({
+                "file_name": file_name,
+                "bytes": img_bytes,
+                "photo_date": photo_date,
+            })
         except Exception as exc:
-            print(f"[Tool Error] Gemini call failed for batch: {exc}")
-            analyses = [
-                {
-                    "file_name": item["file_name"],
-                    "photo_date": item.get("photo_date"),
-                    "growth_stage": "unknown",
-                    "growth_milestone": "unknown",
-                    "estimated_age": "unknown",
-                    "notes": "",
-                    "error": str(exc),
-                }
-                for item in batch
-            ]
+            print(f"[Tool Error] Could not download {file_name} ({tmp_key}): {exc}")
 
-        for analysis in analyses:
-            if analysis.get("growth_stage") == "no_child":
-                logger.info("Skipping %s — no child detected", analysis.get("file_name", "?"))
-                continue
-            description = (
-                f"File: {analysis.get('file_name', '?')}\n"
-                f"Description: {json.dumps(analysis)}\n---"
-            )
-            print(description)
-            individual_descriptions.append(description)
+    if not items:
+        return "No images could be downloaded from the manifest."
 
-    return "\n".join(individual_descriptions)
+    try:
+        gemini_client, model_id = _build_gemini_client(model_id)
+    except EnvironmentError as exc:
+        return f"Error: {exc}"
+
+    return _run_batches(items, gemini_client, model_id)
