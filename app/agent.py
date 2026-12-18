@@ -38,6 +38,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from urllib.parse import urlparse
 
 import boto3
@@ -185,9 +186,35 @@ def _resize_image(image_bytes: bytes) -> bytes:
 # S3 helpers
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=None)
 def _build_s3_client(aws_region: str):
+    """One S3 client per region, pinned to that region's endpoint.
+
+    Cached: the folder/manifest loops call this once per image, and a fresh
+    client per call also lost boto3's per-client bucket-region cache.
+    boto3 clients are thread-safe.
+    """
     cfg = Config(signature_version="s3v4")
-    return boto3.client("s3", region_name=aws_region, config=cfg)
+    return boto3.client(
+        "s3",
+        region_name=aws_region,
+        endpoint_url=f"https://s3.{aws_region}.amazonaws.com",
+        config=cfg,
+    )
+
+
+def main_bucket_region() -> str:
+    """Region of the user's main (home) bucket.
+
+    The backend sends MAIN_BUCKET_REGION because a user's main bucket can be
+    in a different region from the tmp bucket / task (AWS_REGION), e.g.
+    us-east-1 or eu-west-1 while the task runs in ap-south-1. Falls back to
+    AWS_REGION for backends that don't send it yet.
+    """
+    return (
+        os.environ.get("MAIN_BUCKET_REGION", "").strip()
+        or os.environ.get("AWS_REGION", "us-east-1").strip()
+    )
 
 
 def _get_s3_photo_date(bucket: str, key: str, s3_client) -> str | None:
@@ -568,7 +595,8 @@ def scan_and_summarize_folder(folder_path: str) -> str:
     Returns:
         A multi-line string summarising all photos.
     """
-    aws_region = os.environ.get("AWS_REGION", "us-east-1")
+    # Folder mode reads straight from the user's main bucket.
+    aws_region = main_bucket_region()
     model_id = os.environ.get("GEMINI_MODEL_ID", "gemini-2.5-flash")
     skip_resize = _skip_resize_enabled()
 

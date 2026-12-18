@@ -42,8 +42,12 @@ Environment variables (set via --overrides at `aws ecs run-task` time):
                        successful results upload (manifest mode only). The
                        tmp bucket's own lifecycle rule remains the safety
                        net either way.
-    AWS_REGION       — AWS region for both S3 and Gemini/Vertex AI calls
-                       (default: us-east-1).
+    AWS_REGION       — AWS region of the tmp bucket (S3_BUCKET in manifest
+                       mode) and for Gemini/Vertex AI calls (default: us-east-1).
+    MAIN_BUCKET_REGION — Region of the user's main bucket: RESULTS_BUCKET,
+                       and S3_BUCKET in folder mode. Users' main buckets are
+                       regional (ap-south-1 / us-east-1 / eu-west-1), so this
+                       can differ from AWS_REGION. Defaults to AWS_REGION.
     GEMINI_MODEL_ID  — Override the Gemini model ID (default: gemini-2.5-flash)
     FOTOBACK_BACKEND_URL, FOTOBACK_INTERNAL_SECRET
                      — Enable reporting per-photo child verdicts back to the
@@ -70,7 +74,13 @@ import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from app.agent import _download_manifest, scan_and_summarize_folder, scan_and_summarize_manifest
+from app.agent import (
+    _build_s3_client,
+    _download_manifest,
+    main_bucket_region,
+    scan_and_summarize_folder,
+    scan_and_summarize_manifest,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,8 +92,7 @@ logger = logging.getLogger(__name__)
 
 def _upload_results(bucket: str, key: str, json_str: str, aws_region: str) -> None:
     """Write the analysis JSON string back to S3."""
-    cfg = Config(signature_version="s3v4")
-    s3 = boto3.client("s3", region_name=aws_region, config=cfg)
+    s3 = _build_s3_client(aws_region)
     s3.put_object(
         Bucket=bucket,
         Key=key,
@@ -101,8 +110,7 @@ def _download_existing_results(bucket: str, key: str, aws_region: str) -> list[d
     milestone_highlight/stage_highlight still reflect true first-occurrence
     across every photo ever analysed, not just this run's batch.
     """
-    cfg = Config(signature_version="s3v4")
-    s3 = boto3.client("s3", region_name=aws_region, config=cfg)
+    s3 = _build_s3_client(aws_region)
     try:
         obj = s3.get_object(Bucket=bucket, Key=key)
         existing = json.loads(obj["Body"].read().decode("utf-8"))
@@ -245,6 +253,9 @@ def run() -> int:
     manifest_key = os.environ.get("S3_MANIFEST_KEY", "").strip()
     aws_region = os.environ.get("AWS_REGION", "us-east-1").strip()
     results_bucket = os.environ.get("RESULTS_BUCKET", "").strip() or bucket
+    # RESULTS_BUCKET is the user's main bucket, which may be in another
+    # region than the tmp bucket / task (AWS_REGION).
+    main_region = main_bucket_region()
     output_key_override = os.environ.get("OUTPUT_S3_KEY", "").strip()
     tmp_cleanup = os.environ.get("TMP_CLEANUP", "").strip().lower() in ("1", "true", "yes")
     # Both optional: absent means "skip child-status reporting", so local and
@@ -324,7 +335,7 @@ def run() -> int:
     # what's already in `analyses`); required in manifest mode, where a run
     # may cover only a subset of photos, so highlight computation below
     # still sees the full history, not just this run's batch.
-    existing_analyses = _download_existing_results(results_bucket, output_key, aws_region)
+    existing_analyses = _download_existing_results(results_bucket, output_key, main_region)
     merged_by_name = {a["file_name"]: a for a in existing_analyses if a.get("file_name")}
     for a in analyses:
         name = a.get("file_name")
@@ -382,7 +393,7 @@ def run() -> int:
     # ---- Write back to S3 (always the persistent RESULTS_BUCKET) ----
     upload_succeeded = False
     try:
-        _upload_results(results_bucket, output_key, results_json, aws_region)
+        _upload_results(results_bucket, output_key, results_json, main_region)
         upload_succeeded = True
     except Exception as exc:
         # Not fatal — results are already in CloudWatch Logs

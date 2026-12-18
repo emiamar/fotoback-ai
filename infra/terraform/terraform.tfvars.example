@@ -15,7 +15,9 @@ s3_bucket_name   = "fotoback-backups3"
 # All S3 buckets the task role may read/write — one per environment (dev,
 # stage, ...). Every run-task invocation overrides S3_BUCKET at call time,
 # so the IAM policy must allow all of them up front.
-s3_bucket_names  = ["fotoback-backups3"]
+# Include the regional home buckets too (US/Canada -> us-east-1, UK ->
+# eu-west-1); the backend passes their region as MAIN_BUCKET_REGION.
+s3_bucket_names  = ["fotoback-backups3", "fotoback-photos-us-east-1-<env>", "fotoback-photos-eu-west-1-<env>"]
 ecr_repo_name    = "fotoback/ai"
 
 container_cpu    = 512
